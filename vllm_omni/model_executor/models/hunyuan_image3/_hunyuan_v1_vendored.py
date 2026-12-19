@@ -12,6 +12,7 @@
 # HunyuanModel subclass; their unused upstream implementations are omitted.
 """Inference-only HunYuan V1 internals vendored for vllm-omni HunyuanImage3."""
 
+import os
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -194,6 +195,19 @@ class HunYuanAttention(nn.Module):
             self.query_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.key_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
+        self._packed_rope = None
+        if (
+            self.use_qk_norm
+            and self.head_dim == 128
+            and os.environ.get("VLLM_OMNI_HY3_FUSED_ROPE_NORM") == "1"
+        ):
+            from vllm_omni.platforms.npu import is_a5
+
+            if is_a5():
+                from vllm_omni.platforms.npu.models.hunyuan_rope_norm import packed_rope
+
+                self._packed_rope = packed_rope
+
     def forward(
         self,
         positions: "RotaryInput",
@@ -202,19 +216,30 @@ class HunYuanAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         packed_rotary = getattr(self.rotary_emb, "apply_packed", None)
-        if packed_rotary is None:
+        if (
+            self._packed_rope is not None
+            and packed_rotary is not None
+            and qkv.dtype == torch.bfloat16
+            and isinstance(positions, tuple)
+            and len(positions) == 4
+            and positions.cos.dtype == qkv.dtype
+        ):
+            q, k = self._packed_rope(
+                qkv.contiguous(), positions.cos.contiguous(), positions.signed_sin.contiguous(),
+                self.num_heads, self.num_kv_heads,
+            )
+            v = qkv[..., self.q_size + self.kv_size :]
+        elif packed_rotary is None:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q, k = self.rotary_emb(positions, q, k)
         else:
             q, k, v = packed_rotary(positions, qkv, self.q_size, self.kv_size)
+
+        # Keep native RMSNorm: Triton reductions can change BF16 rounding and token selection.
         ori_k = k
         if self.use_qk_norm:
-            q = self.query_layernorm(
-                q.view(-1, self.num_heads, self.head_dim),
-            )
-            k = self.key_layernorm(
-                k.view(-1, self.num_kv_heads, self.head_dim),
-            )
+            q = self.query_layernorm(q.view(-1, self.num_heads, self.head_dim))
+            k = self.key_layernorm(k.view(-1, self.num_kv_heads, self.head_dim))
 
         attn_output = self.attn(q, k, v)
         # For o_proj
