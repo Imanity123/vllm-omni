@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
@@ -1345,7 +1346,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
     1. Replaces ``self.gate`` with a fp32 ``ReplicatedLinear``.
     2. Replaces ``self.experts`` with a ``SharedFusedMoE`` whose routing is a
        no-op unpack of our pre-computed (topk_weights, topk_indices) — the
-       fp32 softmax/topk/renormalize is done in :meth:`forward` here, exactly
+       default FP32 routing runs in :meth:`forward`, exactly
        mirroring HF's ``easy_topk`` math (including ``clamp(min=1e-8)``).
     """
 
@@ -1382,6 +1383,9 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         else:
             top_k = config.moe_topk
         self.top_k = top_k
+        self._topk_first = (
+            current_omni_platform.is_npu() and os.getenv("VLLM_OMNI_HUNYUAN_TOPK_FIRST") == "1"
+        )
 
         intermediate_size = config.intermediate_size
         if config.moe_intermediate_size is not None:
@@ -1459,12 +1463,17 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         # ReplicatedLinear matmul runs in fp32 once we cast the input.
         router_logits, _ = self.gate(hidden_states.float())
 
-        # softmax + topk + clamp-divide renormalization, all in fp32 — matches
-        # ``HunyuanTopKGate.easy_topk`` exactly.
-        gates = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
-        topk_weights, topk_indices = torch.topk(gates, self.top_k, dim=-1)
-        weight_sums = topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights / weight_sums.clamp(min=1e-8)
+        if self._topk_first:
+            # The full softmax denominator cancels when normalizing the selected experts.
+            # FP32 rounding can change ties near the cutoff, so this path is opt-in.
+            topk_logits, topk_indices = torch.topk(router_logits, self.top_k, dim=-1)
+            topk_weights = torch.softmax(topk_logits, dim=-1, dtype=torch.float32)
+        else:
+            # Match HunyuanTopKGate.easy_topk in FP32.
+            gates = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
+            topk_weights, topk_indices = torch.topk(gates, self.top_k, dim=-1)
+            weight_sums = topk_weights.sum(dim=-1, keepdim=True)
+            topk_weights = topk_weights / weight_sums.clamp(min=1e-8)
 
         # Cast topk weights to model dtype for the expert MLP combine.
         # HF: ``topk_weights = topk_weights.to(hidden_states.dtype)`` (line 1207).
