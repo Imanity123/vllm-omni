@@ -1514,19 +1514,25 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
     Reference: https://kexue.fm/archives/10352
     """
 
-    def __init__(self, head_dim: int, rope_theta: float = 10000.0, *, cache_size: int = 0) -> None:
+    def __init__(
+        self, head_dim: int, rope_theta: float = 10000.0, *, cache_size: int = 0, cache_dtype: torch.dtype = torch.float32
+    ) -> None:
         super().__init__()
         self.head_dim = head_dim
         assert head_dim % 4 == 0, f"head_dim must be divisible by 4, got {head_dim}"
         inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-        cos = sin = None
+        table = None
         if cache_size:
             indices = torch.arange(cache_size, device=inv_freq.device, dtype=torch.long)
             cos, sin = self.cos_sin(indices)
-        self.register_buffer("cos_cache", cos, persistent=False)
-        self.register_buffer("sin_cache", sin, persistent=False)
+            cos, sin = cos.to(cache_dtype), sin.to(cache_dtype)
+            lower, upper = sin.chunk(2, dim=-1)
+            # Factor-major layout keeps each result contiguous for any batch size.
+            table = torch.stack((cos, sin, torch.cat((-lower, upper), dim=-1)))
+            table = table.view(3, cache_size, head_dim // 2, 2)
+        self.register_buffer("factor_cache", table, persistent=False)
 
     def cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return FP32 cosine and sine factors of shape (num_tokens, 1, head_dim)."""
@@ -1558,9 +1564,9 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
     def prepare_factors(self, positions: torch.Tensor, dtype: torch.dtype) -> PreparedRotaryFactors:
         multi_axis = positions.ndim == 2 and positions.shape[0] == 3
         use_cache = (
-            self.cos_cache is not None
-            and self.cos_cache.device == positions.device
-            and self.cos_cache.dtype == torch.float32
+            self.factor_cache is not None
+            and self.factor_cache.device == positions.device
+            and self.factor_cache.dtype in (dtype, torch.float32)
             and positions.dtype in (torch.int32, torch.int64)
             and (positions.ndim == 1 or multi_axis)
         )
@@ -1573,20 +1579,19 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
             # (including graph padding) without reading device scalars on host.
             axes = positions[1:] if multi_axis else positions
             torch._assert_async(
-                ((axes >= 0) & (axes < self.cos_cache.shape[0])).all(),
+                ((axes >= 0) & (axes < self.factor_cache.shape[1])).all(),
                 "HunyuanImage3 RoPE position outside cache capacity",
             )
             if multi_axis:
-                # Alternating columns use Y and X independently, including
-                # the repeated second half. T does not enter this RoPE.
-                indices = axes.t().long().repeat(1, self.head_dim // 2).unsqueeze(1)
-                cos = self.cos_cache.gather(0, indices)
-                sin = self.sin_cache.gather(0, indices)
+                # Broadcast Y/X pairs across factors and frequency pairs without repeat.
+                indices = axes.t().long()[None, :, None, :].expand(3, -1, self.head_dim // 2, -1)
+                factors = self.factor_cache.gather(1, indices)
             else:
-                cos = self.cos_cache.index_select(0, positions)
-                sin = self.sin_cache.index_select(0, positions)
-        else:
-            cos, sin = self.cos_sin(positions)
+                factors = self.factor_cache.index_select(1, positions)
+            cos, sin, signed_sin = factors.to(dtype).view(3, positions.shape[-1], 1, self.head_dim).unbind(0)
+            return PreparedRotaryFactors(positions, cos, sin, signed_sin)
+
+        cos, sin = self.cos_sin(positions)
         typed_cos, typed_sin = cos.to(dtype), sin.to(dtype)
         lower, upper = typed_sin.chunk(2, dim=-1)
         signed_sin = torch.cat((-lower, upper), dim=-1)
@@ -1877,9 +1882,9 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
             cache_size = vllm_config.model_config.max_model_len
             if not cache_size or cache_size < 0:
                 raise ValueError("HunyuanImage3 RoPE cache requires a positive max_model_len")
-        self._replace_rotary_embeddings(cache_size)
+        self._replace_rotary_embeddings(cache_size, vllm_config.model_config.dtype)
 
-    def _replace_rotary_embeddings(self, cache_size: int = 0):
+    def _replace_rotary_embeddings(self, cache_size: int = 0, cache_dtype: torch.dtype = torch.float32):
         """Replace vLLM's standard MRotaryEmbedding with the custom
         interleaved 2D RoPE that matches the original HunyuanImage3 model."""
         rope_theta = getattr(self.config, "rope_theta", 10000.0)
@@ -1896,6 +1901,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
             head_dim=head_dim,
             rope_theta=rope_theta,
             cache_size=cache_size,
+            cache_dtype=cache_dtype,
         )
         logger.info("HunyuanImage3 RoPE cache enabled=%s capacity=%d", bool(cache_size), cache_size)
         replaced = 0

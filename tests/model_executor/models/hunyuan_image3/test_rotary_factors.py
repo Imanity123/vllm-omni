@@ -76,16 +76,24 @@ def test_model_prepares_factors_once_for_all_local_layers(monkeypatch):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("multi_axis", [False, True])
-def test_cached_rotary_factors(dtype, multi_axis, monkeypatch):
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
+def test_cached_rotary_factors(dtype, multi_axis, cache_dtype, monkeypatch):
     reference = HunyuanImage3RotaryEmbedding(128, rope_theta=12345)
-    cached = HunyuanImage3RotaryEmbedding(128, rope_theta=12345, cache_size=32)
+    cached = HunyuanImage3RotaryEmbedding(128, rope_theta=12345, cache_size=32, cache_dtype=cache_dtype)
     assert not cached.state_dict()
-    monkeypatch.setattr(cached, "cos_sin", Mock(side_effect=AssertionError("unexpected recomputation")))
+    assert cached.factor_cache.dtype == cache_dtype
+    compute = Mock(wraps=cached.cos_sin)
+    monkeypatch.setattr(cached, "cos_sin", compute)
     y = torch.tensor([31, 0, 7, 7, 2, 0])
     positions = torch.stack((y + 100, y, y.flip(0))) if multi_axis else y
     for n in (1, 6, 3):
         pos = positions[..., :n]
+        compute.reset_mock()
         actual = cached.prepare_factors(pos, dtype)
+        if cache_dtype == torch.bfloat16 and dtype == torch.float32:
+            compute.assert_called_once()
+        else:
+            compute.assert_not_called()
         expected = reference.prepare_factors(pos, dtype)
         for a, b in zip(actual[1:], expected[1:], strict=True):
             torch.testing.assert_close(a, b, atol=0, rtol=0, check_stride=True)
