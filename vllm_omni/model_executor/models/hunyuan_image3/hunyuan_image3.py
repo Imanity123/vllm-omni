@@ -7,6 +7,7 @@ import math
 import os
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import msgspec
@@ -1295,8 +1296,12 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
 
 
 def _hunyuan_image3_select_experts(
-    logits: torch.Tensor, topk: int
+    logits: torch.Tensor, topk: int, topk_first: bool
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if topk_first:
+        selected, indices = torch.topk(logits, topk, dim=-1)
+        return torch.softmax(selected, dim=-1, dtype=torch.float32), indices
+
     # Match HunyuanTopKGate.easy_topk in FP32.
     gates = torch.softmax(logits, dim=-1, dtype=torch.float32)
     weights, indices = torch.topk(gates, topk, dim=-1)
@@ -1309,9 +1314,11 @@ def _hunyuan_image3_direct_routing(
     topk: int,
     renormalize: bool,
     num_experts: int | None = None,
+    *,
+    topk_first: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select experts directly from the FP32 gate logits inside SharedFusedMoE."""
-    weights, indices = _hunyuan_image3_select_experts(gating_output, topk)
+    weights, indices = _hunyuan_image3_select_experts(gating_output, topk, topk_first)
     # Preserve the original model-dtype rounding before the FP32 expert combine.
     return weights.to(hidden_states.dtype).float(), indices.int()
 
@@ -1404,11 +1411,13 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         else:
             top_k = config.moe_topk
         self.top_k = top_k
-        self._direct_routing = (
-            current_omni_platform.is_npu() and os.getenv("VLLM_OMNI_HUNYUAN_DIRECT_ROUTING") == "1"
-        )
-        if self._direct_routing:
-            logger.info_once("HunyuanImage3 MoE direct routing enabled")
+        is_npu = current_omni_platform.is_npu()
+        self._topk_first = is_npu and os.getenv("VLLM_OMNI_HUNYUAN_TOPK_FIRST") == "1"
+        self._direct_routing = is_npu and os.getenv("VLLM_OMNI_HUNYUAN_DIRECT_ROUTING") == "1"
+        if is_npu:
+            logger.info_once(
+                "HunyuanImage3 MoE topk_first=%s direct_routing=%s", self._topk_first, self._direct_routing
+            )
 
         intermediate_size = config.intermediate_size
         if config.moe_intermediate_size is not None:
@@ -1456,7 +1465,11 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             self.shared_mlp = None
 
         # Both callbacks supply normalized weights.
-        routing = _hunyuan_image3_direct_routing if self._direct_routing else _hunyuan_image3_unpack_packed_topk
+        routing = (
+            partial(_hunyuan_image3_direct_routing, topk_first=self._topk_first)
+            if self._direct_routing
+            else _hunyuan_image3_unpack_packed_topk
+        )
         self.experts = SharedFusedMoE(
             shared_experts=self.shared_mlp,
             num_experts=self.n_routed_experts,
@@ -1485,7 +1498,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         if self._direct_routing:
             return self.experts(hidden_states=hidden_states, router_logits=router_logits).view(orig_shape)
 
-        topk_weights, topk_indices = _hunyuan_image3_select_experts(router_logits, self.top_k)
+        topk_weights, topk_indices = _hunyuan_image3_select_experts(router_logits, self.top_k, self._topk_first)
         # Cast topk weights to model dtype for the expert MLP combine.
         # HF: ``topk_weights = topk_weights.to(hidden_states.dtype)`` (line 1207).
         topk_weights = topk_weights.to(hidden_states.dtype)
