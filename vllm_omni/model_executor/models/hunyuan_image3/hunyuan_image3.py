@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
@@ -1293,6 +1294,28 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
         return super()._maybe_apply_prompt_updates(mm_items, mm_res)
 
 
+def _hunyuan_image3_select_experts(
+    logits: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Match HunyuanTopKGate.easy_topk in FP32.
+    gates = torch.softmax(logits, dim=-1, dtype=torch.float32)
+    weights, indices = torch.topk(gates, topk, dim=-1)
+    return weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8), indices
+
+
+def _hunyuan_image3_direct_routing(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    num_experts: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select experts directly from the FP32 gate logits inside SharedFusedMoE."""
+    weights, indices = _hunyuan_image3_select_experts(gating_output, topk)
+    # Preserve the original model-dtype rounding before the FP32 expert combine.
+    return weights.to(hidden_states.dtype).float(), indices.int()
+
+
 def _hunyuan_image3_unpack_packed_topk(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -1343,10 +1366,9 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
     This subclass:
 
     1. Replaces ``self.gate`` with a fp32 ``ReplicatedLinear``.
-    2. Replaces ``self.experts`` with a ``SharedFusedMoE`` whose routing is a
-       no-op unpack of our pre-computed (topk_weights, topk_indices) — the
-       fp32 softmax/topk/renormalize is done in :meth:`forward` here, exactly
-       mirroring HF's ``easy_topk`` math (including ``clamp(min=1e-8)``).
+    2. Uses custom routing to preserve FP32 expert selection. The default
+       path unpacks precomputed weights and IDs. Direct routing computes
+       them directly in the routing callback.
     """
 
     def __init__(
@@ -1382,6 +1404,11 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         else:
             top_k = config.moe_topk
         self.top_k = top_k
+        self._direct_routing = (
+            current_omni_platform.is_npu() and os.getenv("VLLM_OMNI_HUNYUAN_DIRECT_ROUTING") == "1"
+        )
+        if self._direct_routing:
+            logger.info_once("HunyuanImage3 MoE direct routing enabled")
 
         intermediate_size = config.intermediate_size
         if config.moe_intermediate_size is not None:
@@ -1428,12 +1455,8 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         else:
             self.shared_mlp = None
 
-        # Experts with our ``_hunyuan_image3_unpack_packed_topk`` custom
-        # routing — we feed it (topk_weights, topk_indices) packed into
-        # ``router_logits`` in ``forward()`` so the bf16 ``topk_softmax``
-        # CUDA op is bypassed entirely. ``renormalize=False`` because we
-        # already did clamp+divide in fp32 to match HF's
-        # ``topk_weight = topk_weight_1 / clamp(sum, min=1e-8)``.
+        # Both callbacks supply normalized weights.
+        routing = _hunyuan_image3_direct_routing if self._direct_routing else _hunyuan_image3_unpack_packed_topk
         self.experts = SharedFusedMoE(
             shared_experts=self.shared_mlp,
             num_experts=self.n_routed_experts,
@@ -1445,7 +1468,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
-            custom_routing_function=_hunyuan_image3_unpack_packed_topk,
+            custom_routing_function=routing,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1459,13 +1482,10 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         # ReplicatedLinear matmul runs in fp32 once we cast the input.
         router_logits, _ = self.gate(hidden_states.float())
 
-        # softmax + topk + clamp-divide renormalization, all in fp32 — matches
-        # ``HunyuanTopKGate.easy_topk`` exactly.
-        gates = torch.softmax(router_logits, dim=-1, dtype=torch.float32)
-        topk_weights, topk_indices = torch.topk(gates, self.top_k, dim=-1)
-        weight_sums = topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights / weight_sums.clamp(min=1e-8)
+        if self._direct_routing:
+            return self.experts(hidden_states=hidden_states, router_logits=router_logits).view(orig_shape)
 
+        topk_weights, topk_indices = _hunyuan_image3_select_experts(router_logits, self.top_k)
         # Cast topk weights to model dtype for the expert MLP combine.
         # HF: ``topk_weights = topk_weights.to(hidden_states.dtype)`` (line 1207).
         topk_weights = topk_weights.to(hidden_states.dtype)
