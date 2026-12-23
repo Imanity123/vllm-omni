@@ -28,7 +28,7 @@ def test_decode_gate_dispatch(monkeypatch, counts, enabled):
     weights = weights / weights.sum(-1, keepdim=True)
     op = Mock(return_value=(weights, ids.int(), None))
     monkeypatch.setattr(torch_npu, "npu_moe_gating_top_k", op, raising=False)
-    w, i = _hunyuan_image3_direct_routing(hidden, logits, 8, False, topk_first=False, fused_gate=enabled)
+    w, i = _hunyuan_image3_direct_routing(hidden, logits, 8, False, fused_gate=enabled)
     if enabled and counts == (0, 1):
         op.assert_called_once()
         assert op.call_args.kwargs["renorm"] == 1

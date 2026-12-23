@@ -21,7 +21,7 @@ def decode_gate(logits: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.Te
     if not _is_decode_batch():
         from vllm_omni.model_executor.models.hunyuan_image3.hunyuan_image3 import _hunyuan_image3_select_experts
 
-        weights, indices = _hunyuan_image3_select_experts(logits, topk, False)
+        weights, indices = _hunyuan_image3_select_experts(logits, topk)
         return weights, indices.int()
 
     weights, indices, _ = torch_npu.npu_moe_gating_top_k(
