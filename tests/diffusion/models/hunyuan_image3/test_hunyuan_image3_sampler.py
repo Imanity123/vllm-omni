@@ -100,6 +100,27 @@ class FakeEmbeddingModel:
 
 
 class TestTimestepEmbedding:
+    @pytest.mark.parametrize("enabled, expected_calls", [(False, 3), (True, 1)])
+    @torch.inference_mode()
+    def test_ar_timestep_cache(self, enabled, expected_calls, monkeypatch):
+        model = FakeEmbeddingModel()
+        model._cache_ar_timestep = enabled
+        model._ar_timestep_zero = None
+        encode = model._timestep_encode
+        calls = []
+
+        def count_encode(timestep):
+            calls.append(timestep)
+            return encode(timestep)
+
+        monkeypatch.setattr(model, "_timestep_encode", count_encode)
+        for ids in ([1, TIMESTEP, 2], [3], [TIMESTEP]):
+            input_ids = torch.tensor(ids)
+            expected = model.model.embed_input_ids(input_ids)
+            expected[input_ids == TIMESTEP] = -7.0
+            torch.testing.assert_close(model.embed_input_ids(input_ids), expected, rtol=0, atol=0)
+        assert len(calls) == expected_calls
+
     def test_timestep_embedding_avoids_scalar_item_sync(self, monkeypatch):
         model = FakeEmbeddingModel()
         input_ids = torch.tensor([1, TIMESTEP, 2, TIMESTEP], dtype=torch.long)

@@ -1793,6 +1793,8 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
 
         # Used to embed timestep information into the input sequence.
         self.timestep_emb = TimestepEmbedder(hidden_size=config.hidden_size)
+        self._cache_ar_timestep = os.getenv("VLLM_OMNI_HUNYUAN_AR_TIMESTEP_CACHE") == "1"
+        self._ar_timestep_zero: torch.Tensor | None = None
 
         tokenizer = get_tokenizer(
             vllm_config.model_config.tokenizer,
@@ -2217,8 +2219,19 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         # the bidirectional MM region and biased AR ratio prediction toward
         # the first image's bucket.
         timestep_mask = input_ids == self._timestep_token_id
-        timestep_input = torch.zeros((), device=inputs_embeds.device, dtype=inputs_embeds.dtype)
-        timestep_embed = self._timestep_encode(timestep_input).to(inputs_embeds.dtype)
+        # Only the AR scaffold uses a constant timestep. Keep the mask on device
+        # and avoid repeating the TP MLP and its all-reduce on every decode.
+        cache_zero = getattr(self, "_cache_ar_timestep", False) and not torch.is_grad_enabled()
+        timestep_embed = self._ar_timestep_zero if cache_zero else None
+        if (
+            timestep_embed is None
+            or timestep_embed.device != inputs_embeds.device
+            or timestep_embed.dtype != inputs_embeds.dtype
+        ):
+            timestep_input = inputs_embeds.new_zeros(())
+            timestep_embed = self._timestep_encode(timestep_input).to(inputs_embeds.dtype)
+            if cache_zero:
+                self._ar_timestep_zero = timestep_embed
         inputs_embeds = torch.where(timestep_mask.unsqueeze(-1), timestep_embed, inputs_embeds)
 
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
@@ -2283,6 +2296,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        self._ar_timestep_zero = None
         skip_prefixes = ["lm_head."] if self.config.tie_word_embeddings else []
         unexpected_keywords = [
             "final_layer",
