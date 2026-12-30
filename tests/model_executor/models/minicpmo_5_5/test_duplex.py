@@ -17,6 +17,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_K
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin, frame_grid, vision_slots
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS, tool_definitions
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -42,6 +43,7 @@ def checkpoint_factory(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["duplex", "turn", "thinker"])
 def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
     path = get_deploy_config_path("minicpmo_5_5.yaml")
     pipeline = checkpoint_factory.get_pipeline_config("checkpoint", True)
@@ -812,6 +814,7 @@ def test_duplex_sampler_uses_session_policy_in_batch_order():
 def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkpoint_factory):
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
 
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
     path = get_deploy_config_path("minicpmo_5_5.yaml")
     deploy = load_deploy_config(path)

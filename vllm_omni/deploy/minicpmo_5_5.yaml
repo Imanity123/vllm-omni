@@ -14,6 +14,7 @@ duplex_session:
 
 connectors: ${modes.${profile}.connectors}
 stages: ${modes.${profile}.stages}
+platforms: ${modes.${profile}.platforms}
 
 thinker_defaults: &thinker
   stage_id: 0
@@ -158,6 +159,60 @@ modes:
         max_num_seqs: ${duplex_session.max_sessions}
         gpu_memory_utilization: 0.58
         devices: '1'
+    platforms:
+      npu:
+        cuda_mps: false
+        stages:
+          - stage_id: 0
+            enable_flashinfer_autotune: false
+            attention_config: null
+            max_num_batched_tokens: 4096
+            max_num_seqs: 20
+            max_model_len: 32768
+            gpu_memory_utilization: 0.93
+            kv_cache_memory_bytes: 11811160064
+            compilation_config:
+              mode: 0
+              custom_ops: [all]
+              cudagraph_mode: FULL_DECODE_ONLY
+              cudagraph_capture_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16]
+            additional_config:
+              minicpmo_duplex_split_prefill_decode: true
+              minicpmo_duplex_max_prefill_admissions: 8
+              minicpmo_duplex_early_cpu_preprocessing: true
+              minicpmo_duplex_vision_graphs: true
+              minicpmo_duplex_prefill_graphs: false
+              minicpmo_duplex_sampling_graphs: true
+            hf_overrides:
+              duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2, 4, 8]
+              duplex_overlap_encoders: false
+              duplex_audio_encoder_batching: true
+              duplex_audio_encoder_cuda_graph: true
+              duplex_audio_encoder_cuda_graph_cache_buckets: [500, 1000, 1500]
+          - stage_id: 1
+            attention_backend: null
+            max_num_seqs: 16
+            gpu_memory_utilization: 0.22
+            compilation_config:
+              mode: 0
+              cudagraph_mode: FULL_DECODE_ONLY
+              decode_cudagraph_capture_request_sizes: [1, 2, 4, 6, 8, 12, 16]
+            hf_overrides:
+              duplex_talker_nonterminal_graph: false
+              duplex_talker_unit_graph: false
+              duplex_talker_backbone_graph: false
+            additional_config:
+              fused_batch_decode: false
+          - stage_id: 2
+            max_num_seqs: 16
+            gpu_memory_utilization: 0.20
+            devices: '1,1,1'
+            num_replicas: 3
+            additional_config:
+              tts_causal_cuda_graphs: false
+              tts_warmup_variable_chunks: true
+              code2wav_enable_npu_graph: true
+              code2wav_max_npu_graphs: 192
 
   turn:
     session_mode: turn
@@ -273,6 +328,85 @@ modes:
         num_replicas: 2
         env:
           CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: '50'
+    platforms:
+      npu:
+        cuda_mps: false
+        connectors:
+          connector_of_shared_memory:
+            extra:
+              hift_graph_width_bucket: 50
+              hift_graph_codec_chunk_frames: [53]
+              hift_graph_continuation_frames: null
+              hift_graph_exact_batch_sizes: null
+              hift_cuda_channels_last_resblocks: false
+              cfm_npu_float16: true
+              cfm_onset_merge: true
+              cfm_max_graphs: 64
+              cfm_graph_capture_frames: [50, 100]
+              cfm_attention_copy_max_bytes: 67108864
+              max_graph_batch: 64
+              micro_batch_size: 16
+              whole_euler_pad_max_rows: 7
+              code2wav_encoder_padded_flow_history: 416
+              code2wav_encoder_padded_flow_continuations: true
+              token2wav_float16: false
+              token2wav_setup_cache_size: 96
+              token2wav_setup_host_cache_size: 256
+              token2wav_runtime_prompt_cache_size: 512
+              ref_setup_batch_size: 8
+              token2wav_ref_prefetch_setup: false
+              token2wav_ref_cpu_prefetch_workers: 0
+        stages:
+          - stage_id: 0
+            enable_flashinfer_autotune: false
+            attention_config: null
+            gpu_memory_utilization: 0.94
+            kv_cache_memory_bytes: 12133282611
+            compilation_config:
+              mode: 0
+              custom_ops: [all]
+              cudagraph_mode: FULL_DECODE_ONLY
+              prefill_cudagraph_capture_token_sizes: null
+              decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+            speculative_config:
+              method: ngram
+              num_speculative_tokens: 5
+              prompt_lookup_min: 1
+              prompt_lookup_max: 4
+          - stage_id: 1
+            attention_backend: null
+            kv_cache_memory_bytes: 8589934592
+            gpu_memory_utilization: 0.22
+            speculative_config:
+              method: ngram
+              num_speculative_tokens: 15
+              prompt_lookup_min: 1
+              prompt_lookup_max: 1
+            compilation_config:
+              mode: 0
+              cudagraph_mode: FULL_DECODE_ONLY
+              decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+            additional_config:
+              ar_prefill_admission_min_batch: 4
+              ar_prefill_admission_max_wait_ms: 10
+              ar_prefill_admission_high_load:
+                min_running: 32
+                min_batch: 10
+                max_wait_ms: 20
+              fused_batch_decode: true
+          - stage_id: 2
+            gpu_memory_utilization: 0.30
+            devices: '1,1'
+            num_replicas: 2
+            env: null
+            additional_config:
+              generation_min_batch_size: 8
+              generation_max_wait_ms: 8
+              replica_routing_policy: reference
+              code2wav_enable_npu_graph: true
+              code2wav_max_npu_graphs: 64
+              cfm_graph_batch_buckets: [1, 2, 4, 8, 16]
+              generation_first_chunk_express: false
 
   thinker:
     session_mode: duplex
@@ -282,6 +416,7 @@ modes:
     max_sessions: 8
     collect_stats: false
     connectors: null
+    platforms: {}
     stages:
       - stage_id: 0
         max_num_seqs: ${duplex_session.max_sessions}
