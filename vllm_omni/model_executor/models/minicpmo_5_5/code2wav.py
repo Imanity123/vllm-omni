@@ -67,7 +67,10 @@ class CausalVocoder:
         self._stream_block_frames = stream_block_frames
         self._cache_setup = cache_setup
         try:
-            from stepaudio2 import Token2wav
+            if current_omni_platform.is_npu():
+                from vllm_omni.platforms.npu.models.minicpmo_5_5_token2wav import NPUToken2wav as Token2wav
+            else:
+                from stepaudio2 import Token2wav
         except ImportError as exc:
             raise ImportError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2") from exc
 
